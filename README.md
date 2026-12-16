@@ -26,14 +26,77 @@ A zero-dependency SinusBot script (`youtube-auto-radio.js`) that keeps the music
 - `yt-dlp` configured in SinusBot `config.ini` (`YoutubeDLPath = "/path/to/yt-dlp"`)
 - Permission to allow the `http` script module (prompted automatically when enabling the script in the SinusBot web UI)
 
-## Installation
+## Installation (Ubuntu)
 
-1. Copy [`youtube-auto-radio.js`](./youtube-auto-radio.js) into your SinusBot `scripts/` directory (for example `/opt/sinusbot/scripts/youtube-auto-radio.js`).
-2. Restart SinusBot so it detects the new script.
-3. Open the SinusBot web interface → **Settings → Scripts**.
-4. Enable **YouTube Auto Radio (!qyt)**, adjust any settings you like, and click **Save**.
+### Standard Ubuntu installation (systemd)
+
+1. **Locate your SinusBot `scripts/` directory** (by default `/opt/sinusbot/scripts`). If you are unsure where SinusBot is installed, check `WorkingDirectory` and `User` in the service definition:
+   ```bash
+   systemctl cat sinusbot
+   ```
+
+2. **Download [`youtube-auto-radio.js`](./youtube-auto-radio.js) into your SinusBot `scripts/` directory**:
+   ```bash
+   sudo curl -fsSL https://raw.githubusercontent.com/AmazingProjex/Sinusbot-radio-script/main/youtube-auto-radio.js \
+     -o /opt/sinusbot/scripts/youtube-auto-radio.js
+   ```
+
+3. **Set ownership and permissions** so the SinusBot service user (usually `sinusbot`) can read it:
+   ```bash
+   sudo chown sinusbot:sinusbot /opt/sinusbot/scripts/youtube-auto-radio.js
+   sudo chmod 644 /opt/sinusbot/scripts/youtube-auto-radio.js
+   ```
+   *(If `systemctl cat sinusbot` showed a different `User=` or `WorkingDirectory=`, substitute those in the commands above.)*
+
+4. **Restart SinusBot** so it detects and loads the new script file:
+   ```bash
+   sudo systemctl restart sinusbot
+   ```
+
+5. **Enable the script in the SinusBot Web UI**:
+   - Open your SinusBot web interface (typically `http://<server-ip>:8087`).
+   - Go to **Settings → Scripts**.
+   - Find **YouTube Auto Radio (!qyt)** and tick the checkbox to enable it.
+   - When prompted, confirm/allow the required **`http`** module (used to fetch YouTube recommendations).
+   - Adjust any options (such as lead time or seed count) if desired, and click **Save changes**.
+
+6. **Verify it is running**:
+   - Check the **Instance Log** in the SinusBot web interface (or run `sudo journalctl -u sinusbot -n 50 --no-pager`) for:
+     ```text
+     [AutoRadio] Loaded v1.0.0 (status: ON, mode: !qyt, leadTime: 25s, ...)
+     ```
+   - In TeamSpeak or Discord chat, run `!radio status` and start a song with `!qyt <youtube-url>`.
 
 > **Note:** No API keys are required. If you already have SinusBot's default `sinusbot-commands.js` + `command.js` enabled, `!radio` automatically integrates with `!help` / `!man radio` and coexists with `!qyt`, `!yt`, `!ytdl`, `!qytdl`, `!ytstream`, `!stop`, and `!!stop`.
+
+### Docker on Ubuntu
+
+If you run SinusBot in Docker on Ubuntu, place [`youtube-auto-radio.js`](./youtube-auto-radio.js) inside your host-mounted `scripts/` volume (or copy it into the container) and restart the container:
+
+```bash
+# Option A: if ./scripts is mounted from the host
+curl -fsSL https://raw.githubusercontent.com/AmazingProjex/Sinusbot-radio-script/main/youtube-auto-radio.js \
+  -o /path/to/sinusbot/scripts/youtube-auto-radio.js
+
+# Option B: copy directly into a running container (replace <container> with your container name)
+curl -fsSL https://raw.githubusercontent.com/AmazingProjex/Sinusbot-radio-script/main/youtube-auto-radio.js -o youtube-auto-radio.js
+docker cp youtube-auto-radio.js <container>:/opt/sinusbot/scripts/youtube-auto-radio.js
+
+# Restart the container, then enable the script in Settings -> Scripts
+docker restart <container>
+```
+
+### Updating
+
+To update to the latest version on Ubuntu (systemd), re-download the script, ensure ownership, and restart SinusBot:
+
+```bash
+sudo curl -fsSL https://raw.githubusercontent.com/AmazingProjex/Sinusbot-radio-script/main/youtube-auto-radio.js \
+  -o /opt/sinusbot/scripts/youtube-auto-radio.js
+sudo chown sinusbot:sinusbot /opt/sinusbot/scripts/youtube-auto-radio.js
+sudo chmod 644 /opt/sinusbot/scripts/youtube-auto-radio.js
+sudo systemctl restart sinusbot
+```
 
 ## Chat Commands
 
