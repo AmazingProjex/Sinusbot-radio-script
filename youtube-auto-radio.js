@@ -1,6 +1,6 @@
 registerPlugin({
     name: 'YouTube Auto Radio (!qyt)',
-    version: '1.0.0',
+    version: '1.0.1',
     description: 'Automatically queues related YouTube songs (using !qyt / media.enqueueYt) based on previously played songs when the current song is about to end and the queue is empty.',
     author: 'AmazingProjex',
     engine: '>= 1.0.0',
@@ -172,6 +172,13 @@ registerPlugin({
         }
     }
 
+    function debugTickState(msg) {
+        if (msg !== lastTickDebugState) {
+            lastTickDebugState = msg;
+            debug('Tick: ' + msg);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Runtime state
     // -------------------------------------------------------------------------
@@ -208,6 +215,11 @@ registerPlugin({
     let inFlight = false;
     let pendingJob = null; // { jobId, candidate, candidates, attempt, startedAt, reason }
     let pollTimer = null;
+    let resumeQueueTimer = null;
+    let detectedPositionUnit = null; // null | 'ms' | 's'
+    let lastPosSample = null; // { trackKey, pos, ts }
+    let lastTickDebugState = '';
+    let lastHttpError = '';
 
     // -------------------------------------------------------------------------
     // Persistence helpers
@@ -253,7 +265,8 @@ registerPlugin({
     function stripChatWrappers(text) {
         if (!text) return '';
         return String(text)
-            .replace(/\[\/?url(?:=[^\]]*)?\]/gi, '')
+            .replace(/\[url=([^\]]+)\][^\[]*\[\/url\]/gi, '$1')
+            .replace(/\[\/?url\]/gi, '')
             .replace(/^[<("'`]+|[>)"'`.,!?]+$/g, '')
             .trim();
     }
@@ -414,7 +427,10 @@ registerPlugin({
 
     function resolveTrackMetadata(track) {
         const trackId = String(safeTrackCall(track, 'id') || '');
-        const title = String(safeTrackCall(track, 'tempTitle') || safeTrackCall(track, 'title') || '').trim();
+        let title = String(safeTrackCall(track, 'tempTitle') || safeTrackCall(track, 'title') || '').trim();
+        if (!title) {
+            title = String(safeTrackCall(track, 'filename') || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+        }
         const artist = String(safeTrackCall(track, 'tempArtist') || safeTrackCall(track, 'artist') || '').trim();
         const sourceUrl = String(safeTrackCall(track, 'sourceURL') || '');
         const trackUrl = String(safeTrackCall(track, 'url') || '');
@@ -771,11 +787,14 @@ registerPlugin({
             },
             function (err, data) {
                 if (err || !data) {
-                    debug('YTM radio failed for ' + videoId + ': ' + (err ? err.message : 'empty'));
+                    const msg = err ? err.message : 'empty';
+                    lastHttpError = 'YTM radio: ' + msg;
+                    debug('YTM radio failed for ' + videoId + ': ' + msg);
                     callback([]);
                     return;
                 }
                 const items = extractCandidatesFromTree(data, videoId);
+                if (items.length > 0) lastHttpError = '';
                 debug('YTM radio returned ' + items.length + ' candidates for ' + videoId);
                 callback(items);
             }
@@ -805,11 +824,14 @@ registerPlugin({
             },
             function (err, data) {
                 if (err || !data) {
-                    debug('YT web next failed for ' + videoId + ': ' + (err ? err.message : 'empty'));
+                    const msg = err ? err.message : 'empty';
+                    lastHttpError = 'YT web next: ' + msg;
+                    debug('YT web next failed for ' + videoId + ': ' + msg);
                     callback([]);
                     return;
                 }
                 const items = extractCandidatesFromTree(data, videoId);
+                if (items.length > 0) lastHttpError = '';
                 debug('YT web next returned ' + items.length + ' candidates for ' + videoId);
                 callback(items);
             }
@@ -828,18 +850,22 @@ registerPlugin({
             }
         }, function (error, response) {
             if (error || !response || response.statusCode !== 200) {
-                debug('Watch page fetch failed for ' + videoId + ': ' + (error || (response && response.statusCode)));
+                const msg = error || ('status ' + (response && response.statusCode));
+                lastHttpError = 'Watch page: ' + msg;
+                debug('Watch page fetch failed for ' + videoId + ': ' + msg);
                 callback([]);
                 return;
             }
             const html = response.data ? response.data.toString() : '';
             const initialData = extractYtInitialDataFromHtml(html);
             if (!initialData) {
+                lastHttpError = 'Watch page: could not parse ytInitialData';
                 debug('Could not parse ytInitialData for ' + videoId);
                 callback([]);
                 return;
             }
             const items = extractCandidatesFromTree(initialData, videoId);
+            if (items.length > 0) lastHttpError = '';
             debug('Watch page returned ' + items.length + ' candidates for ' + videoId);
             callback(items);
         });
@@ -872,11 +898,14 @@ registerPlugin({
             },
             function (err, data) {
                 if (err || !data) {
-                    debug('YouTube search failed for "' + query + '": ' + (err ? err.message : 'empty'));
+                    const msg = err ? err.message : 'empty';
+                    lastHttpError = 'Search: ' + msg;
+                    debug('YouTube search failed for "' + query + '": ' + msg);
                     callback([]);
                     return;
                 }
                 const items = extractCandidatesFromTree(data, null);
+                if (items.length > 0) lastHttpError = '';
                 debug('YouTube search returned ' + items.length + ' results for "' + query + '"');
                 callback(items);
             }
@@ -1264,7 +1293,13 @@ registerPlugin({
     // -------------------------------------------------------------------------
     function enqueueCandidateList(candidates, attempt, reason) {
         if (!candidates || candidates.length === 0) {
-            log('No eligible YouTube recommendations found (' + reason + ').');
+            log(
+                'No eligible YouTube recommendations found ('
+                + reason
+                + ', history=' + history.length
+                + (lastHttpError ? ', lastError=' + lastHttpError : '')
+                + ').'
+            );
             inFlight = false;
             pendingJob = null;
             return;
@@ -1328,6 +1363,7 @@ registerPlugin({
         }
 
         inFlight = true;
+        lastHttpError = '';
         debug('Finding next recommendation (' + reason + ') based on ' + history.length + ' played song(s)...');
 
         findNextCandidates(function (candidates) {
@@ -1372,6 +1408,49 @@ registerPlugin({
         }
     }
 
+    function normalizeTrackPositionMs(rawPos, durationMs, updateSample) {
+        const pos = Number(rawPos || 0);
+        if (isNaN(pos) || pos <= 0) {
+            return 0;
+        }
+
+        const now = Date.now();
+        if (updateSample !== false) {
+            if (lastPosSample && lastPosSample.trackKey === currentTrackKey) {
+                const deltaPos = pos - lastPosSample.pos;
+                const deltaWallMs = now - lastPosSample.ts;
+                if (deltaPos > 0 && deltaWallMs >= 1000) {
+                    const ratePerSec = deltaPos / (deltaWallMs / 1000);
+                    if (ratePerSec < 20) {
+                        if (detectedPositionUnit !== 's') {
+                            debug('Detected audio.getTrackPosition() unit: seconds');
+                        }
+                        detectedPositionUnit = 's';
+                    } else if (ratePerSec >= 100) {
+                        if (detectedPositionUnit !== 'ms') {
+                            debug('Detected audio.getTrackPosition() unit: milliseconds');
+                        }
+                        detectedPositionUnit = 'ms';
+                    }
+                }
+            }
+            lastPosSample = { trackKey: currentTrackKey, pos: pos, ts: now };
+        }
+
+        if (detectedPositionUnit === 's') {
+            return pos * 1000;
+        }
+        if (detectedPositionUnit === 'ms') {
+            return pos;
+        }
+
+        // Heuristic fallback before two samples are observed
+        if (durationMs >= 10000 && pos < 1000 && (now - currentTrackStartedAt) >= 4000) {
+            return pos * 1000;
+        }
+        return pos;
+    }
+
     function checkPlaybackTick() {
         // Clear stale pending jobs in case ytdl never emitted an event
         if (pendingJob && (Date.now() - pendingJob.startedAt) > PENDING_JOB_TIMEOUT_MS) {
@@ -1384,10 +1463,12 @@ registerPlugin({
         }
 
         if (SETTINGS.pauseWhenAlone && isBotAloneInChannel()) {
+            debugTickState('paused because bot is alone in channel');
             return;
         }
 
         if (SETTINGS.skipWhenPlaylistActive && hasActivePlaylist()) {
+            debugTickState('skipped because a local playlist is active');
             return;
         }
 
@@ -1396,11 +1477,13 @@ registerPlugin({
         }
 
         if (typeof audio.isRepeat === 'function' && audio.isRepeat()) {
+            debugTickState('skipped because repeat mode is enabled');
             return;
         }
 
         const queue = media.getQueue() || [];
         if (queue.length > 0) {
+            debugTickState('queue has ' + queue.length + ' track(s); waiting');
             return;
         }
 
@@ -1420,13 +1503,15 @@ registerPlugin({
 
         const durationMs = Number(safeTrackCall(track, 'duration') || 0);
         if (durationMs <= 0) {
+            debugTickState('track duration is 0 (will rely on trackEnd)');
             return;
         }
 
-        const posMs = Number(audio.getTrackPosition() || 0);
+        const posMs = normalizeTrackPositionMs(audio.getTrackPosition(), durationMs, true);
         // Wait briefly after track start so short clips or initial metadata settles
         const minElapsedMs = Math.min(3000, Math.floor(durationMs * 0.2));
         if (posMs < minElapsedMs) {
+            debugTickState('waiting for track start settle (' + Math.round(posMs / 1000) + 's/' + Math.round(durationMs / 1000) + 's)');
             return;
         }
 
@@ -1435,19 +1520,50 @@ registerPlugin({
             debug('Current track has ' + remainingSec.toFixed(1) + 's remaining and queue is empty -> auto-queueing.');
             enqueuedForTrackKey = currentTrackKey;
             triggerAutoEnqueue('pre-end');
+        } else {
+            const bucketSec = Math.floor(remainingSec / 10) * 10;
+            const titleLabel = String(safeTrackCall(track, 'tempTitle') || safeTrackCall(track, 'title') || 'track');
+            debugTickState('playing "' + titleLabel + '" (~' + bucketSec + 's left, queue=0)');
         }
+    }
+
+    function clearResumeQueueTimer() {
+        if (resumeQueueTimer && typeof clearTimeout === 'function') {
+            clearTimeout(resumeQueueTimer);
+        }
+        resumeQueueTimer = null;
+    }
+
+    function tryResumeQueueIfStopped(sourceLabel) {
+        if (!audio.isPlaying() && !manuallyStopped) {
+            const queue = media.getQueue() || [];
+            if (queue.length > 0 && typeof media.playQueueNext === 'function') {
+                debug('Playback stopped (' + sourceLabel + '); calling media.playQueueNext().');
+                media.playQueueNext();
+                return true;
+            }
+        }
+        return false;
     }
 
     // -------------------------------------------------------------------------
     // SinusBot event listeners
     // -------------------------------------------------------------------------
+    event.on('connect', function () {
+        debug('Connected to server; AutoRadio is active (status: ' + (radioEnabled ? 'ON' : 'OFF') + ').');
+    });
+
     event.on('track', function (track) {
         manuallyStopped = false;
+        clearResumeQueueTimer();
+        lastPosSample = null;
+        lastTickDebugState = '';
         currentTrackStartedAt = Date.now();
         currentTrackKey = String(safeTrackCall(track, 'id') || safeTrackCall(track, 'title') || 'track') + ':' + currentTrackStartedAt;
         enqueuedForTrackKey = null;
 
         const metaInfo = resolveTrackMetadata(track);
+        debug('track started: title="' + metaInfo.title + '", videoId=' + (metaInfo.videoId || 'none') + ', durationMs=' + safeTrackCall(track, 'duration'));
         recordHistoryEntry(metaInfo);
     });
 
@@ -1461,23 +1577,46 @@ registerPlugin({
 
     event.on('trackEnd', function (track) {
         if (!SETTINGS.resumeOnTrackEnd) return;
-        if (!radioEnabled || manuallyStopped || inFlight || pendingJob) return;
-        if (SETTINGS.pauseWhenAlone && isBotAloneInChannel()) return;
-        if (SETTINGS.skipWhenPlaylistActive && hasActivePlaylist()) return;
-        if (typeof audio.isRepeat === 'function' && audio.isRepeat()) return;
+        if (!radioEnabled) {
+            debug('trackEnd ignored: AutoRadio is OFF.');
+            return;
+        }
+        if (manuallyStopped) {
+            debug('trackEnd ignored: playback was manually stopped.');
+            return;
+        }
+        if (inFlight || pendingJob) {
+            debug('trackEnd ignored: recommendation/download already in progress.');
+            return;
+        }
+        if (SETTINGS.pauseWhenAlone && isBotAloneInChannel()) {
+            debug('trackEnd ignored: bot is alone in channel.');
+            return;
+        }
+        if (SETTINGS.skipWhenPlaylistActive && hasActivePlaylist()) {
+            debug('trackEnd ignored: local playlist is active.');
+            return;
+        }
+        if (typeof audio.isRepeat === 'function' && audio.isRepeat()) {
+            debug('trackEnd ignored: repeat mode is enabled.');
+            return;
+        }
 
         // If we already enqueued for this track before it ended, let SinusBot play the queued track
         if (currentTrackKey && enqueuedForTrackKey === currentTrackKey) {
+            debug('trackEnd ignored: already enqueued next track for current track.');
             return;
         }
 
         const queue = media.getQueue() || [];
         if (queue.length > 0) {
+            debug('trackEnd ignored: queue has ' + queue.length + ' track(s).');
             return;
         }
 
         // Ignore tracks that ended almost immediately (e.g. instant stop/error) unless history exists
         if (history.length === 0 && SETTINGS.fallbackQueries.length === 0) {
+            debug('trackEnd ignored: no history and no fallbackQueries.');
             return;
         }
 
@@ -1490,6 +1629,8 @@ registerPlugin({
         if (!ev) return;
         const videoId = extractYouTubeVideoId(ev.url);
         const evTrackId = ev.trackId ? String(ev.trackId) : null;
+        debug('ytdl.success: jobId=' + ev.jobId + ', url=' + ev.url + ', trackId=' + (evTrackId || 'none'));
+
         if (evTrackId && ev.url) {
             urlByTrackId[evTrackId] = ev.url;
         }
@@ -1511,16 +1652,17 @@ registerPlugin({
             pendingJob = null;
 
             const label = formatTrackLabel(finishedJob.candidate);
-            log('Successfully queued via !qyt: ' + label);
+            log('Successfully queued via !' + SETTINGS.enqueueMethod + ': ' + label);
             announce('[AutoRadio] Queued next song: ' + label + ' (' + buildWatchUrl(finishedJob.candidate.videoId) + ')');
 
-            // If playback already stopped while yt-dlp was fetching, start the queued song immediately
-            if (!audio.isPlaying() && !manuallyStopped) {
-                const queue = media.getQueue() || [];
-                if (queue.length > 0 && typeof media.playQueueNext === 'function') {
-                    debug('Playback stopped during download; calling media.playQueueNext().');
-                    media.playQueueNext();
-                }
+            // If playback already stopped while yt-dlp was fetching, start the queued song
+            // (and schedule a short delayed re-check in case SinusBot inserts into queue right after ytdl.success)
+            if (!tryResumeQueueIfStopped('ytdl.success immediate') && !audio.isPlaying() && !manuallyStopped && typeof setTimeout === 'function') {
+                clearResumeQueueTimer();
+                resumeQueueTimer = setTimeout(function () {
+                    resumeQueueTimer = null;
+                    tryResumeQueueIfStopped('ytdl.success delayed');
+                }, 1500);
             }
             return;
         }
@@ -1598,13 +1740,28 @@ registerPlugin({
     function executeRadioCommand(action, reply) {
         const prefix = getCommandPrefix();
         const arg1 = action ? String(action).trim().toLowerCase() : '';
+        debug('!radio command invoked: action="' + (arg1 || 'status') + '"');
 
         if (!arg1 || arg1 === 'status') {
             const recentSeeds = selectSeedEntries().slice(0, 3).map(formatTrackLabel);
             const seedSummary = recentSeeds.length > 0 ? recentSeeds.join(' | ') : 'none yet';
+            const isPlayingNow = Boolean(audio.isPlaying());
+            const qLen = (media.getQueue() || []).length;
+            let playbackSummary = 'Playing: no (queue: ' + qLen + ')';
+            if (isPlayingNow) {
+                const curTrack = media.getCurrentTrack();
+                const durMs = curTrack ? Number(safeTrackCall(curTrack, 'duration') || 0) : 0;
+                if (durMs > 0) {
+                    const posMs = normalizeTrackPositionMs(audio.getTrackPosition(), durMs, false);
+                    playbackSummary = 'Playing: yes (' + Math.round(posMs / 1000) + 's/' + Math.round(durMs / 1000) + 's, queue: ' + qLen + ')';
+                } else {
+                    playbackSummary = 'Playing: yes (stream/unknown dur, queue: ' + qLen + ')';
+                }
+            }
             reply(
                 '[AutoRadio] Status: ' + (radioEnabled ? 'ON' : 'OFF')
                 + ' | Mode: !' + SETTINGS.enqueueMethod
+                + ' | ' + playbackSummary
                 + ' | History: ' + history.length + ' song(s)'
                 + ' | Lead time: ' + SETTINGS.leadTimeSeconds + 's'
                 + ' | Recent seeds: ' + seedSummary
@@ -1790,6 +1947,7 @@ registerPlugin({
             clearInterval(pollTimer);
             pollTimer = null;
         }
+        clearResumeQueueTimer();
         saveHistory();
         debug('Unloaded cleanly.');
     });

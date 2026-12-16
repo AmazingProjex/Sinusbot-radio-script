@@ -38,8 +38,11 @@ function createSinusBotHarness(options = {}) {
     let enqueueYtBehavior = options.enqueueYtBehavior || null;
     let httpHandler = options.httpHandler || (() => ({ statusCode: 404, data: Buffer.from('') }));
 
+    let nowMs = typeof options.initialNowMs === 'number' ? options.initialNowMs : Date.now();
     const intervals = [];
     let intervalIdCounter = 1;
+    const timeouts = [];
+    let timeoutIdCounter = 1;
 
     function makeTrack(fields) {
         return {
@@ -51,6 +54,7 @@ function createSinusBotHarness(options = {}) {
             artist: () => fields.artist || '',
             tempTitle: () => fields.tempTitle || '',
             tempArtist: () => fields.tempArtist || '',
+            filename: () => fields.filename || '',
             duration: () => Number(fields.duration || 0)
         };
     }
@@ -174,6 +178,16 @@ function createSinusBotHarness(options = {}) {
 
     let registeredManifest = null;
 
+    const MockDate = function (...args) {
+        if (args.length === 0) {
+            return new Date(nowMs);
+        }
+        return new Date(...args);
+    };
+    MockDate.now = () => nowMs;
+    MockDate.UTC = Date.UTC;
+    MockDate.parse = Date.parse;
+
     const sandbox = {
         registerPlugin: (manifest, mainFn) => {
             registeredManifest = manifest;
@@ -195,12 +209,22 @@ function createSinusBotHarness(options = {}) {
                 if (entry.id === id) entry.cleared = true;
             }
         },
+        setTimeout: (fn, ms) => {
+            const id = timeoutIdCounter++;
+            timeouts.push({ id, fn, ms, cleared: false, ran: false });
+            return id;
+        },
+        clearTimeout: (id) => {
+            for (const entry of timeouts) {
+                if (entry.id === id) entry.cleared = true;
+            }
+        },
         Math: Object.create(Math, {
             random: {
                 value: options.randomFn || (() => 0)
             }
         }),
-        Date,
+        Date: MockDate,
         JSON,
         RegExp,
         Error,
@@ -231,6 +255,19 @@ function createSinusBotHarness(options = {}) {
         }
     }
 
+    function advanceTime(ms) {
+        nowMs += ms;
+    }
+
+    function flushTimeouts() {
+        for (const entry of timeouts) {
+            if (!entry.cleared && !entry.ran) {
+                entry.ran = true;
+                entry.fn();
+            }
+        }
+    }
+
     return {
         manifest: registeredManifest,
         logs,
@@ -242,9 +279,12 @@ function createSinusBotHarness(options = {}) {
         httpRequests,
         instanceStore,
         intervals,
+        timeouts,
         makeTrack,
         emit,
         tick,
+        advanceTime,
+        flushTimeouts,
         getPlayQueueNextCalls: () => playQueueNextCalls,
         setPlaying: (val) => { playing = val; },
         setRepeat: (val) => { repeat = val; },
@@ -990,4 +1030,195 @@ test('registers !radio with SinusBot default command.js on load without double-r
     assert.equal(chatReplies.length, 0);
 });
 
+test('auto-detects audio.getTrackPosition() returning seconds instead of milliseconds', () => {
+    const h = createSinusBotHarness({
+        initialNowMs: 1700000000000,
+        config: { leadTimeSeconds: 25, debugLog: true },
+        httpHandler: () => ({
+            statusCode: 200,
+            json: makeYtmNextResponse([
+                { videoId: 'secUnitNxt1', title: 'Next After Seconds Track', artist: 'Band', lengthText: '3:30' }
+            ])
+        })
+    });
 
+    const track = h.makeTrack({
+        id: 't-sec',
+        sourceURL: 'https://www.youtube.com/watch?v=secSeed1111',
+        title: 'Seconds Position Track',
+        duration: 170000 // 170 seconds in ms
+    });
+    h.setPlaying(true);
+    h.setCurrentTrack(track);
+    h.emit('track', track);
+
+    // First sample: 150 (in seconds -> 20s remaining)
+    h.setTrackPositionMs(150);
+    h.tick();
+    assert.equal(h.enqueuedYtUrls.length, 0); // first sample is < 1000ms without wall-clock delta yet
+
+    // Advance clock 2000ms, position advances +2 -> detected as seconds (152s / 170s = 18s left <= 25s)
+    h.advanceTime(2000);
+    h.setTrackPositionMs(152);
+    h.tick();
+
+    assert.equal(h.enqueuedYtUrls.length, 1);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=secUnitNxt1');
+    assert.ok(h.logs.some((l) => l.includes('Detected audio.getTrackPosition() unit: seconds')));
+});
+
+test('extracts YouTube video ID from TeamSpeak [URL=...]label[/URL] BBCode chat links', () => {
+    const h = createSinusBotHarness({
+        config: { leadTimeSeconds: 25 },
+        httpHandler: (req) => {
+            if (req.url.includes('music.youtube.com/youtubei/v1/next')) {
+                const body = JSON.parse(req.body);
+                assert.equal(body.videoId, 'ts3Labeled1');
+                return {
+                    statusCode: 200,
+                    json: makeYtmNextResponse([
+                        { videoId: 'aftrTs3Lbl1', title: 'Related Song', artist: 'Artist', lengthText: '3:30' }
+                    ])
+                };
+            }
+            return { statusCode: 404, body: '' };
+        }
+    });
+
+    h.emit('chat', {
+        mode: 2,
+        client: { isSelf: () => false, chat: () => {} },
+        channel: { chat: () => {} },
+        text: '!qyt [URL=https://youtu.be/ts3Labeled1]Cool Song[/URL]'
+    });
+
+    // Simulate ytdl.success + track starting with empty sourceURL
+    h.emit('ytdl.success', { url: 'https://www.youtube.com/watch?v=ts3Labeled1', jobId: 'u-bbcode' });
+    const track = h.makeTrack({ id: 'bb-1', title: 'Cool Song', duration: 180000 });
+    h.setPlaying(true);
+    h.setCurrentTrack(track);
+    h.emit('track', track);
+    h.setTrackPositionMs(165000);
+    h.tick();
+
+    assert.equal(h.enqueuedYtUrls.length, 1);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=aftrTs3Lbl1');
+});
+
+test('delayed playQueueNext() fires when queue is populated shortly after ytdl.success', () => {
+    const h = createSinusBotHarness({
+        httpHandler: () => ({
+            statusCode: 200,
+            json: makeYtmNextResponse([
+                { videoId: 'delayedVid1', title: 'Delayed Queue Track', artist: 'Band', lengthText: '3:20' }
+            ])
+        })
+    });
+
+    const track = h.makeTrack({
+        id: 't-delay',
+        sourceURL: 'https://www.youtube.com/watch?v=delaySeed11',
+        title: 'Delay Seed',
+        duration: 0
+    });
+    h.setPlaying(true);
+    h.setCurrentTrack(track);
+    h.emit('track', track);
+
+    // Track ends with empty queue -> triggers track-end enqueue
+    h.setPlaying(false);
+    h.setQueue([]);
+    h.emit('trackEnd', track);
+    assert.equal(h.enqueuedYtUrls.length, 1);
+
+    // ytdl.success arrives BEFORE queue has been updated
+    h.emit('ytdl.success', { url: 'https://www.youtube.com/watch?v=delayedVid1', jobId: 'job-1' });
+    assert.equal(h.getPlayQueueNextCalls(), 0);
+
+    // SinusBot populates queue right afterward; delayed timeout triggers playQueueNext()
+    h.setQueue([h.makeTrack({ id: 'q-delayed', title: 'Delayed Queue Track', duration: 200000 })]);
+    h.flushTimeouts();
+    assert.equal(h.getPlayQueueNextCalls(), 1);
+});
+
+test('falls back to track.filename() when title() and tempTitle() are empty', () => {
+    const h = createSinusBotHarness({
+        config: { leadTimeSeconds: 25 },
+        httpHandler: (req) => {
+            if (req.url.includes('youtubei/v1/search')) {
+                const body = JSON.parse(req.body);
+                assert.equal(body.query, 'Linkin Park - Numb');
+                return {
+                    statusCode: 200,
+                    json: {
+                        contents: {
+                            twoColumnSearchResultsRenderer: {
+                                primaryContents: {
+                                    sectionListRenderer: {
+                                        contents: [{
+                                            itemSectionRenderer: {
+                                                contents: [{
+                                                    videoRenderer: {
+                                                        videoId: 'kXYiU_JCYtU',
+                                                        title: { runs: [{ text: 'Numb (Official Music Video) - Linkin Park' }] },
+                                                        lengthText: { simpleText: '3:07' }
+                                                    }
+                                                }]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            if (req.url.includes('music.youtube.com/youtubei/v1/next')) {
+                return {
+                    statusCode: 200,
+                    json: makeYtmNextResponse([
+                        { videoId: 'eVTXPUF4Oz4', title: 'In The End', artist: 'Linkin Park', lengthText: '3:36' }
+                    ])
+                };
+            }
+            return { statusCode: 404, body: '' };
+        }
+    });
+
+    const track = h.makeTrack({
+        id: 'file-only',
+        filename: 'Linkin Park - Numb.mp3',
+        duration: 187000
+    });
+    h.setPlaying(true);
+    h.setCurrentTrack(track);
+    h.emit('track', track);
+    h.setTrackPositionMs(170000);
+    h.tick();
+
+    assert.equal(h.enqueuedYtUrls.length, 1);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=eVTXPUF4Oz4');
+});
+
+test('!radio status includes live playback state, position/duration, and queue length', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness();
+    const track = h.makeTrack({
+        id: 't-stat',
+        sourceURL: 'https://www.youtube.com/watch?v=statSeed111',
+        title: 'Status Track',
+        duration: 180000
+    });
+    h.setPlaying(true);
+    h.setCurrentTrack(track);
+    h.emit('track', track);
+    h.setTrackPositionMs(120000);
+    h.setQueue([]);
+
+    h.emit('chat', { mode: 2, client, channel, text: '!radio status' });
+    assert.equal(replies.length, 1);
+    assert.ok(replies[0].includes('Playing: yes (120s/180s, queue: 0)'));
+});
