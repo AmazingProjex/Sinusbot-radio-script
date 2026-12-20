@@ -4,7 +4,8 @@ A zero-dependency SinusBot script (`youtube-auto-radio.js`) that keeps the music
 
 ## Features
 
-- **Built for SinusBot + `yt-dlp` + default commands**: Calls `media.enqueueYt(url)` (same as `!qyt`, or optionally `media.enqueueYtdl(url)` for `!qytdl`), which uses your configured `YoutubeDLPath` (`yt-dlp`) automatically. Automatically registers `!radio` in `!help` if `command.js` is active (with a built-in fallback if not).
+- **Built for SinusBot + `yt-dlp` + default commands**: Calls `media.enqueueYt(url)` (same as `!qyt`, or optionally `media.enqueueYtdl(url)` for `!qytdl`), which uses your configured `YoutubeDLPath` (`yt-dlp`) automatically. Automatically registers `!radio`, `!yts`, and `!qyts` in `!help` if `command.js` is active (with a built-in fallback if not).
+- **YouTube search commands (`!yts` / `!qyts`)**: Search YouTube by song name (no URL or API key needed) and either play immediately (`!yts`, equivalent to `!yt` with `ytStream` fallback) or add to the queue (`!qyts`, equivalent to `!qyt` with auto-start when idle). Both also accept direct YouTube URLs, skip live streams unless requested, retry the next result on `yt-dlp` errors, and seed Auto Radio history as `[user]` requests.
 - **Seamless pre-end queueing**: Monitors playback (`audio.getTrackPosition()` vs `track.duration()`) and enqueues the next song before the current track finishes (default: `25` seconds left, giving `yt-dlp` time to download) whenever `media.getQueue()` is empty.
 - **`trackEnd` safety net**: If a track has unknown duration or ends early with an empty queue, queues a recommendation and calls `media.playQueueNext()` once `yt-dlp` finishes.
 - **Multi-seed recommendations (no API key required)**:
@@ -63,11 +64,11 @@ A zero-dependency SinusBot script (`youtube-auto-radio.js`) that keeps the music
 6. **Verify it is running**:
    - Check the **Instance Log** in the SinusBot web interface (or run `sudo journalctl -u sinusbot -n 50 --no-pager`) for:
      ```text
-     [AutoRadio] Loaded v1.0.0 (status: ON, mode: !qyt, leadTime: 25s, ...)
+     [AutoRadio] Loaded v1.1.0 (status: ON, mode: !qyt, search: !yts/!qyts, leadTime: 25s, ...)
      ```
-   - In TeamSpeak or Discord chat, run `!radio status` and start a song with `!qyt <youtube-url>`.
+   - In TeamSpeak or Discord chat, run `!radio status` and start a song with `!qyt <youtube-url>`, `!yts <song name>`, or `!qyts <song name>`.
 
-> **Note:** No API keys are required. If you already have SinusBot's default `sinusbot-commands.js` + `command.js` enabled, `!radio` automatically integrates with `!help` / `!man radio` and coexists with `!qyt`, `!yt`, `!ytdl`, `!qytdl`, `!ytstream`, `!stop`, and `!!stop`.
+> **Note:** No API keys are required. If you already have SinusBot's default `sinusbot-commands.js` + `command.js` enabled, `!radio`, `!yts`, and `!qyts` automatically integrate with `!help` / `!man` and coexist with `!qyt`, `!yt`, `!ytdl`, `!qytdl`, `!ytstream`, `!stop`, and `!!stop`.
 
 ### Docker on Ubuntu
 
@@ -104,7 +105,9 @@ Uses your SinusBot instance's configured command prefix (default `!`):
 
 | Command | Description |
 | --- | --- |
-| `!radio` / `!radio status` | Show current status (ON/OFF), queue mode (`!qyt` / `!qytdl`), history count, lead time, and recent seed songs |
+| `!yts <song name or URL>` | Search YouTube and play the top result immediately (`!yt` equivalent; uses `media.yt` or `media.ytdl`, with `media.ytStream` fallback) |
+| `!qyts <song name or URL>` | Search YouTube and add the top result to the queue (`!qyt` equivalent; uses `media.enqueueYt` or `media.enqueueYtdl`, auto-starts if idle) |
+| `!radio` / `!radio status` | Show current status (ON/OFF), queue mode (`!qyt` / `!qytdl`), live playback state, history count, lead time, and recent seed songs |
 | `!radio on` | Enable Auto Radio |
 | `!radio off` | Disable Auto Radio |
 | `!radio next` | Immediately pick and enqueue a recommended song via `yt-dlp` |
@@ -116,7 +119,9 @@ Uses your SinusBot instance's configured command prefix (default `!`):
 All options are editable from the SinusBot Web UI under **Settings → Scripts → YouTube Auto Radio (!qyt)**:
 
 - **Auto Radio status on startup**: Start enabled (default) or disabled.
-- **Queue method**: `!qyt` (`media.enqueueYt`, default — temp download via `yt-dlp` without saving to library) or `!qytdl` (`media.enqueueYtdl` — download, save to library, and enqueue).
+- **Queue method**: `!qyt` (`media.enqueueYt`, default — temp download via `yt-dlp` without saving to library) or `!qytdl` (`media.enqueueYtdl` — download, save to library, and enqueue; also switches `!yts` to `media.ytdl`).
+- **YouTube search & instant play command**: Custom trigger name for the `!yt` search equivalent (default: `yts`).
+- **YouTube search & queue command**: Custom trigger name for the `!qyt` search equivalent (default: `qyts`).
 - **Lead time before track ends**: Seconds remaining on the current track before enqueueing the next song (default: `25` seconds to give `yt-dlp` download buffer).
 - **Number of previous songs to base recommendations on**: Rolling seed window (default: `5`).
 - **Avoid repeating the last N played songs**: Deduplication window (default: `50`).

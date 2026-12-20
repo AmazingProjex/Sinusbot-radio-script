@@ -21,6 +21,9 @@ function createSinusBotHarness(options = {}) {
     const serverChats = [];
     const enqueuedYtUrls = [];
     const enqueuedYtdlUrls = [];
+    const playedYtUrls = [];
+    const playedYtdlUrls = [];
+    const streamedYtUrls = [];
     const registeredCommands = {};
     const httpRequests = [];
     let playQueueNextCalls = 0;
@@ -36,6 +39,7 @@ function createSinusBotHarness(options = {}) {
     const backendName = options.backendName || 'ts3';
     let nextJobCounter = 1;
     let enqueueYtBehavior = options.enqueueYtBehavior || null;
+    const ytStreamResult = Boolean(options.ytStreamResult);
     let httpHandler = options.httpHandler || (() => ({ statusCode: 404, data: Buffer.from('') }));
 
     let nowMs = typeof options.initialNowMs === 'number' ? options.initialNowMs : Date.now();
@@ -75,6 +79,20 @@ function createSinusBotHarness(options = {}) {
             getCurrentTrack: () => currentTrack,
             getQueue: () => queue.slice(),
             getActivePlaylist: () => activePlaylist,
+            yt: (url) => {
+                playedYtUrls.push(url);
+                const jobId = 'job-yt-' + (nextJobCounter++);
+                return jobId;
+            },
+            ytdl: (url, play) => {
+                playedYtdlUrls.push({ url, play });
+                const jobId = 'job-ytdl-' + (nextJobCounter++);
+                return jobId;
+            },
+            ytStream: (url) => {
+                streamedYtUrls.push(url);
+                return ytStreamResult;
+            },
             enqueueYt: (url) => {
                 enqueuedYtUrls.push(url);
                 if (typeof enqueueYtBehavior === 'function') {
@@ -157,6 +175,12 @@ function createSinusBotHarness(options = {}) {
                     addArgument(fn) {
                         const argBuilder = {
                             string: {
+                                _name: '',
+                                _optional: false,
+                                setName(n) { this._name = n; return this; },
+                                optional() { this._optional = true; return this; }
+                            },
+                            rest: {
                                 _name: '',
                                 _optional: false,
                                 setName(n) { this._name = n; return this; },
@@ -275,6 +299,9 @@ function createSinusBotHarness(options = {}) {
         serverChats,
         enqueuedYtUrls,
         enqueuedYtdlUrls,
+        playedYtUrls,
+        playedYtdlUrls,
+        streamedYtUrls,
         registeredCommands,
         httpRequests,
         instanceStore,
@@ -1222,3 +1249,237 @@ test('!radio status includes live playback state, position/duration, and queue l
     assert.equal(replies.length, 1);
     assert.ok(replies[0].includes('Playing: yes (120s/180s, queue: 0)'));
 });
+
+function makeYtSearchResponse(items) {
+    return {
+        contents: {
+            twoColumnSearchResultsRenderer: {
+                primaryContents: {
+                    sectionListRenderer: {
+                        contents: [{
+                            itemSectionRenderer: {
+                                contents: items.map((it) => ({
+                                    videoRenderer: {
+                                        videoId: it.videoId,
+                                        title: { runs: [{ text: it.title }] },
+                                        ownerText: { runs: [{ text: it.artist || '' }] },
+                                        lengthText: it.isLive ? { simpleText: 'LIVE' } : { simpleText: it.lengthText || '3:30' }
+                                    }
+                                }))
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    };
+}
+
+test('!yts searches YouTube, plays immediately via media.yt, replies with title/URL, and tags track as [user]', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness({
+        httpHandler: (req) => {
+            if (req.url.includes('youtubei/v1/search')) {
+                const body = JSON.parse(req.body);
+                assert.equal(body.query, 'linkin park numb');
+                return {
+                    statusCode: 200,
+                    json: makeYtSearchResponse([
+                        { videoId: 'kXYiU_JCYtU', title: 'Numb', artist: 'Linkin Park', lengthText: '3:08' },
+                        { videoId: '8qJcbeO3Ajs', title: 'Numb (Alt)', artist: 'LatinHype', lengthText: '3:06' }
+                    ])
+                };
+            }
+            return { statusCode: 404, body: '' };
+        }
+    });
+
+    h.emit('chat', { mode: 2, client, channel, text: '!yts linkin park numb' });
+    assert.equal(h.playedYtUrls.length, 1);
+    assert.equal(h.playedYtUrls[0], 'https://www.youtube.com/watch?v=kXYiU_JCYtU');
+    assert.equal(replies.length, 1);
+    assert.ok(replies[0].includes('Playing: Linkin Park - Numb'));
+    assert.ok(replies[0].includes('https://www.youtube.com/watch?v=kXYiU_JCYtU'));
+
+    // Track starts with empty metadata -> filled from userRequestedMeta and tagged as [user]
+    h.emit('track', h.makeTrack({ id: 't-yts', sourceURL: 'https://www.youtube.com/watch?v=kXYiU_JCYtU', duration: 188000 }));
+    h.emit('chat', { mode: 1, client, channel, text: '!radio history' });
+    assert.ok(replies[replies.length - 1].includes('Linkin Park - Numb [user]'));
+});
+
+test('!qyts searches YouTube, enqueues via media.enqueueYt, replies with title/URL, and auto-starts when idle', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness({
+        httpHandler: (req) => {
+            if (req.url.includes('youtubei/v1/search')) {
+                const body = JSON.parse(req.body);
+                assert.equal(body.query, 'bohemian rhapsody');
+                return {
+                    statusCode: 200,
+                    json: makeYtSearchResponse([
+                        { videoId: 'fJ9rUzIMcZQ', title: 'Bohemian Rhapsody', artist: 'Queen Official', lengthText: '6:00' }
+                    ])
+                };
+            }
+            return { statusCode: 404, body: '' };
+        }
+    });
+
+    h.setPlaying(false);
+    h.setQueue([]);
+    h.emit('chat', { mode: 2, client, channel, text: '!qyts bohemian rhapsody' });
+    assert.equal(h.enqueuedYtUrls.length, 1);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ');
+    assert.equal(replies.length, 1);
+    assert.ok(replies[0].includes('Added to queue: Queen Official - Bohemian Rhapsody'));
+
+    // SinusBot finishes downloading and inserts into queue right after ytdl.success
+    h.emit('ytdl.success', { url: 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ', jobId: 'job-1' });
+    assert.equal(h.getPlayQueueNextCalls(), 0);
+    h.setQueue([h.makeTrack({ id: 'q-1', title: 'Bohemian Rhapsody', duration: 360000 })]);
+    h.flushTimeouts();
+    assert.equal(h.getPlayQueueNextCalls(), 1);
+});
+
+test('!yts and !qyts use media.ytdl and media.enqueueYtdl when enqueueMethod is set to !qytdl (1)', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness({
+        config: { enqueueMethod: '1' },
+        httpHandler: () => ({
+            statusCode: 200,
+            json: makeYtSearchResponse([
+                { videoId: 'Cr8K88UcO0s', title: 'Titi Me Pregunto', artist: 'Bad Bunny', lengthText: '4:51' }
+            ])
+        })
+    });
+
+    h.emit('chat', { mode: 2, client, channel, text: '!yts bad bunny titi' });
+    h.emit('chat', { mode: 2, client, channel, text: '!qyts bad bunny titi' });
+
+    assert.equal(h.playedYtdlUrls.length, 1);
+    assert.equal(h.playedYtdlUrls[0].url, 'https://www.youtube.com/watch?v=Cr8K88UcO0s');
+    assert.equal(h.playedYtdlUrls[0].play, true);
+    assert.equal(h.enqueuedYtdlUrls.length, 1);
+    assert.equal(h.enqueuedYtdlUrls[0], 'https://www.youtube.com/watch?v=Cr8K88UcO0s');
+    assert.equal(h.playedYtUrls.length, 0);
+    assert.equal(h.enqueuedYtUrls.length, 0);
+});
+
+test('!yts and !qyts handle direct YouTube URLs (including TS3 BBCode) without calling search API', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness();
+    h.emit('chat', { mode: 2, client, channel, text: '!yts [URL]https://youtu.be/directVid11[/URL]' });
+    h.emit('chat', { mode: 2, client, channel, text: '!qyts [URL=https://www.youtube.com/watch?v=directVid22]Song[/URL]' });
+
+    assert.equal(h.httpRequests.length, 0);
+    assert.deepEqual(h.playedYtUrls, ['https://www.youtube.com/watch?v=directVid11']);
+    assert.deepEqual(h.enqueuedYtUrls, ['https://www.youtube.com/watch?v=directVid22']);
+});
+
+test('!yts falls back to media.ytStream on ytdl.error and !qyts retries the next search result', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness({
+        ytStreamResult: true,
+        httpHandler: () => ({
+            statusCode: 200,
+            json: makeYtSearchResponse([
+                { videoId: 'yPYZpwSpKmA', title: 'First Match', artist: 'Artist A', lengthText: '3:25' },
+                { videoId: 'djV11Xbc914', title: 'Second Match', artist: 'Artist B', lengthText: '3:48' }
+            ])
+        })
+    });
+
+    // !yts fails -> falls back to ytStream
+    h.emit('chat', { mode: 2, client, channel, text: '!yts synth pop' });
+    assert.equal(h.playedYtUrls.length, 1);
+    h.emit('ytdl.error', { jobId: 'job-yt-1', url: h.playedYtUrls[0] }, 'download failed');
+    assert.deepEqual(h.streamedYtUrls, ['https://www.youtube.com/watch?v=yPYZpwSpKmA']);
+
+    // !qyts fails -> retries next candidate
+    h.emit('chat', { mode: 2, client, channel, text: '!qyts synth pop' });
+    assert.equal(h.enqueuedYtUrls.length, 1);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=yPYZpwSpKmA');
+    h.emit('ytdl.error', { jobId: 'job-2', url: h.enqueuedYtUrls[0] }, 'video unavailable');
+    assert.equal(h.enqueuedYtUrls.length, 2);
+    assert.equal(h.enqueuedYtUrls[1], 'https://www.youtube.com/watch?v=djV11Xbc914');
+    assert.ok(replies.some((m) => m.includes('Retrying with: Artist B - Second Match')));
+});
+
+test('search skips live streams for normal queries but keeps live results when query asks for live', () => {
+    const replies = [];
+    const client = { isSelf: () => false, chat: (msg) => replies.push(msg) };
+    const channel = { chat: (msg) => replies.push(msg) };
+
+    const h = createSinusBotHarness({
+        httpHandler: () => ({
+            statusCode: 200,
+            json: makeYtSearchResponse([
+                { videoId: 'rFZHOHl-L8A', title: 'lofi hip hop radio', artist: 'Lofi Girl', isLive: true },
+                { videoId: 'sOS9aOIXPEk', title: 'Something About Us', artist: 'Daft Punk', lengthText: '3:51' }
+            ])
+        })
+    });
+
+    h.emit('chat', { mode: 2, client, channel, text: '!qyts chill music' });
+    h.emit('chat', { mode: 2, client, channel, text: '!qyts lofi girl live' });
+
+    assert.equal(h.enqueuedYtUrls.length, 2);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=sOS9aOIXPEk');
+    assert.equal(h.enqueuedYtUrls[1], 'https://www.youtube.com/watch?v=rFZHOHl-L8A');
+});
+
+test('custom searchPlayCommand/searchQueueCommand names register with command.js and show usage when empty', () => {
+    const h = createSinusBotHarness({
+        enableCommandLib: true,
+        config: {
+            searchPlayCommand: '!PlaySong',
+            searchQueueCommand: '!AddSong'
+        },
+        httpHandler: () => ({
+            statusCode: 200,
+            json: makeYtSearchResponse([
+                { videoId: 'FGBhQbmPwH8', title: 'One More Time', artist: 'Daft Punk', lengthText: '5:21' }
+            ])
+        })
+    });
+
+    h.emit('load');
+    assert.ok(h.registeredCommands.playsong);
+    assert.ok(h.registeredCommands.addsong);
+    assert.equal(h.registeredCommands.playsong.args[0]._optional, true);
+    assert.equal(h.registeredCommands.addsong.args[0]._optional, true);
+
+    const replies = [];
+    h.registeredCommands.playsong.handler({}, { query: '' }, (msg) => replies.push(msg));
+    assert.ok(replies[0].includes('Usage: !playsong <song name or YouTube URL>'));
+
+    h.registeredCommands.addsong.handler({}, { query: 'daft punk one more time' }, (msg) => replies.push(msg));
+    assert.equal(h.enqueuedYtUrls.length, 1);
+    assert.equal(h.enqueuedYtUrls[0], 'https://www.youtube.com/watch?v=FGBhQbmPwH8');
+    assert.ok(replies[1].includes('Added to queue: Daft Punk - One More Time'));
+
+    // Direct chat event does not double-reply when command.js is active
+    const chatReplies = [];
+    h.emit('chat', {
+        mode: 1,
+        client: { isSelf: () => false, chat: (msg) => chatReplies.push(msg) },
+        text: '!playsong daft punk'
+    });
+    assert.equal(chatReplies.length, 0);
+});
+

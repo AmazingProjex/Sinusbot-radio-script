@@ -1,7 +1,7 @@
 registerPlugin({
     name: 'YouTube Auto Radio (!qyt)',
-    version: '1.0.1',
-    description: 'Automatically queues related YouTube songs (using !qyt / media.enqueueYt) based on previously played songs when the current song is about to end and the queue is empty.',
+    version: '1.1.0',
+    description: 'Automatically queues related YouTube songs (using !qyt / media.enqueueYt) based on previously played songs, and adds !yts / !qyts commands to search YouTube by song name and play or queue immediately.',
     author: 'AmazingProjex',
     engine: '>= 1.0.0',
     backends: ['ts3', 'discord'],
@@ -24,6 +24,18 @@ registerPlugin({
                 '!qyt - Enqueue via yt-dlp without saving permanently (recommended)',
                 '!qytdl - Download, save to library, and enqueue via yt-dlp'
             ]
+        },
+        {
+            name: 'searchPlayCommand',
+            title: 'YouTube search & instant play command (!yt equivalent, default: yts)',
+            type: 'string',
+            placeholder: 'yts'
+        },
+        {
+            name: 'searchQueueCommand',
+            title: 'YouTube search & queue command (!qyt equivalent, default: qyts)',
+            type: 'string',
+            placeholder: 'qyts'
         },
         {
             name: 'leadTimeSeconds',
@@ -128,9 +140,17 @@ registerPlugin({
         return clamped;
     }
 
+    function parseCommandName(value, fallback) {
+        if (typeof value !== 'string') return fallback;
+        const cleaned = value.trim().replace(/^[!./]+/, '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        return cleaned || fallback;
+    }
+
     const SETTINGS = {
         enabledByDefault: String(config.enabledByDefault) !== '1',
         enqueueMethod: String(config.enqueueMethod) === '1' ? 'qytdl' : 'qyt',
+        searchPlayCommand: parseCommandName(config.searchPlayCommand, 'yts'),
+        searchQueueCommand: parseCommandName(config.searchQueueCommand, 'qyts'),
         leadTimeSeconds: parseIntSetting(config.leadTimeSeconds, 25, 5, 120),
         seedCount: parseIntSetting(config.seedCount, 5, 1, 15),
         noRepeatCount: parseIntSetting(config.noRepeatCount, 50, 5, 250),
@@ -146,6 +166,11 @@ registerPlugin({
             : [],
         debugLog: Boolean(config.debugLog)
     };
+
+    if (SETTINGS.searchPlayCommand === SETTINGS.searchQueueCommand) {
+        SETTINGS.searchPlayCommand = 'yts';
+        SETTINGS.searchQueueCommand = 'qyts';
+    }
 
     const POLL_INTERVAL_MS = 2000;
     const HTTP_TIMEOUT_MS = 10000;
@@ -201,6 +226,12 @@ registerPlugin({
 
     /** @type {Object.<string, {videoId: string, title: string, artist: string, url: string}>} */
     const radioQueuedMeta = {};
+
+    /** @type {Object.<string, {videoId: string, title: string, artist: string, url: string}>} */
+    const userRequestedMeta = {};
+
+    /** @type {Object.<string, {jobId: string, mode: 'play'|'queue', candidate: object, candidates: Array<object>, attempt: number, query: string, reply: function, startedAt: number}>} */
+    const manualSearchJobs = {};
 
     /** @type {Object.<string, string>} */
     const urlByTrackId = {};
@@ -470,8 +501,12 @@ registerPlugin({
             source = 'radio';
             if (!finalTitle) finalTitle = radioQueuedMeta[videoId].title || '';
             if (!finalArtist) finalArtist = radioQueuedMeta[videoId].artist || '';
-        } else if (videoId && recentUserVideoIds[videoId]) {
+        } else if (videoId && (recentUserVideoIds[videoId] || userRequestedMeta[videoId])) {
             source = 'user';
+            if (userRequestedMeta[videoId]) {
+                if (!finalTitle) finalTitle = userRequestedMeta[videoId].title || '';
+                if (!finalArtist) finalArtist = userRequestedMeta[videoId].artist || '';
+            }
         }
 
         return {
@@ -1453,9 +1488,18 @@ registerPlugin({
 
     function checkPlaybackTick() {
         // Clear stale pending jobs in case ytdl never emitted an event
-        if (pendingJob && (Date.now() - pendingJob.startedAt) > PENDING_JOB_TIMEOUT_MS) {
+        const now = Date.now();
+        if (pendingJob && (now - pendingJob.startedAt) > PENDING_JOB_TIMEOUT_MS) {
             debug('Pending yt-dlp job ' + pendingJob.jobId + ' timed out; clearing lock.');
             pendingJob = null;
+        }
+        const searchJobIds = Object.keys(manualSearchJobs);
+        for (let s = 0; s < searchJobIds.length; s++) {
+            const jid = searchJobIds[s];
+            if (manualSearchJobs[jid] && (now - manualSearchJobs[jid].startedAt) > PENDING_JOB_TIMEOUT_MS) {
+                debug('Manual search yt-dlp job ' + jid + ' timed out; clearing.');
+                delete manualSearchJobs[jid];
+            }
         }
 
         if (!radioEnabled || manuallyStopped || inFlight || pendingJob) {
@@ -1647,7 +1691,34 @@ registerPlugin({
             }
         }
 
-        if (pendingJob && String(ev.jobId) === pendingJob.jobId) {
+        const jobKey = ev.jobId !== undefined && ev.jobId !== null ? String(ev.jobId) : '';
+        const searchJob = jobKey ? manualSearchJobs[jobKey] : null;
+        if (searchJob) {
+            delete manualSearchJobs[jobKey];
+            log('Search ' + searchJob.mode + ' ready: ' + formatTrackLabel(searchJob.candidate));
+            if (searchJob.mode === 'queue') {
+                if (!tryResumeQueueIfStopped('search ytdl.success immediate') && !audio.isPlaying() && !manuallyStopped && typeof setTimeout === 'function') {
+                    clearResumeQueueTimer();
+                    resumeQueueTimer = setTimeout(function () {
+                        resumeQueueTimer = null;
+                        tryResumeQueueIfStopped('search ytdl.success delayed');
+                    }, 1500);
+                }
+            }
+            if (videoId) {
+                recentUserVideoIds[videoId] = Date.now();
+                const current = media.getCurrentTrack();
+                const currentId = current ? String(safeTrackCall(current, 'id') || '') : '';
+                if (evTrackId && currentId && evTrackId === currentId && history.length > 0 && !history[history.length - 1].videoId) {
+                    history[history.length - 1].videoId = videoId;
+                    history[history.length - 1].url = buildWatchUrl(videoId);
+                    saveHistory();
+                }
+            }
+            return;
+        }
+
+        if (pendingJob && jobKey === pendingJob.jobId) {
             const finishedJob = pendingJob;
             pendingJob = null;
 
@@ -1681,7 +1752,38 @@ registerPlugin({
     });
 
     event.on('ytdl.error', function (ev, message) {
-        if (!ev || !pendingJob || String(ev.jobId) !== pendingJob.jobId) {
+        if (!ev) {
+            return;
+        }
+
+        const jobKey = ev.jobId !== undefined && ev.jobId !== null ? String(ev.jobId) : '';
+        const searchJob = jobKey ? manualSearchJobs[jobKey] : null;
+        if (searchJob) {
+            delete manualSearchJobs[jobKey];
+            const failedUrl = buildWatchUrl(searchJob.candidate.videoId);
+            log('yt-dlp failed for search ' + searchJob.mode + ' ' + failedUrl + ': ' + (message || 'unknown error'));
+            failedVideoIds[searchJob.candidate.videoId] = Date.now();
+
+            if (searchJob.mode === 'play' && typeof media.ytStream === 'function') {
+                try {
+                    if (media.ytStream(failedUrl)) {
+                        log('Falling back to media.ytStream for ' + failedUrl);
+                        return;
+                    }
+                } catch (err) {
+                    debug('media.ytStream fallback failed: ' + err);
+                }
+            }
+
+            if (searchJob.candidates.length > 0 && searchJob.attempt < MAX_ENQUEUE_RETRIES) {
+                dispatchSearchCandidates(searchJob.mode, searchJob.candidates, searchJob.attempt + 1, searchJob.query, searchJob.reply);
+            } else {
+                searchJob.reply('[AutoRadio] Failed to ' + (searchJob.mode === 'play' ? 'play' : 'queue') + ' "' + searchJob.query + '": ' + (message || 'yt-dlp error'));
+            }
+            return;
+        }
+
+        if (!pendingJob || jobKey !== pendingJob.jobId) {
             return;
         }
 
@@ -1735,6 +1837,151 @@ registerPlugin({
         } catch (err) {
             debug('Failed to reply to chat: ' + err);
         }
+    }
+
+    function orderSearchResults(results, query) {
+        const valid = (results || []).filter(function (item) {
+            return item && item.videoId;
+        });
+        if (/\b(live|livestream|radio|stream|24\/7)\b/i.test(query || '')) {
+            return valid;
+        }
+        const nonLive = [];
+        const live = [];
+        for (let i = 0; i < valid.length; i++) {
+            if (valid[i].isLive) {
+                live.push(valid[i]);
+            } else {
+                nonLive.push(valid[i]);
+            }
+        }
+        return nonLive.concat(live);
+    }
+
+    function dispatchSearchCandidates(mode, candidates, attempt, query, reply) {
+        if (!candidates || candidates.length === 0) {
+            reply('[AutoRadio] No playable YouTube results found for "' + query + '".');
+            return;
+        }
+
+        if (attempt > MAX_ENQUEUE_RETRIES) {
+            reply('[AutoRadio] Failed to ' + (mode === 'play' ? 'play' : 'queue') + ' "' + query + '" after ' + MAX_ENQUEUE_RETRIES + ' attempts.');
+            return;
+        }
+
+        const candidate = candidates[0];
+        const remaining = candidates.slice(1);
+        const url = buildWatchUrl(candidate.videoId);
+        const label = formatTrackLabel(candidate);
+
+        manuallyStopped = false;
+        delete radioQueuedMeta[candidate.videoId];
+        recentUserVideoIds[candidate.videoId] = Date.now();
+        userRequestedMeta[candidate.videoId] = {
+            videoId: candidate.videoId,
+            title: candidate.title || '',
+            artist: candidate.artist || '',
+            url: url
+        };
+
+        const useYtdlSave = SETTINGS.enqueueMethod === 'qytdl';
+        let jobId;
+        let callError = null;
+        try {
+            if (mode === 'play') {
+                if (useYtdlSave && typeof media.ytdl === 'function') {
+                    jobId = media.ytdl(url, true);
+                } else {
+                    jobId = media.yt(url);
+                }
+            } else {
+                if (useYtdlSave && typeof media.enqueueYtdl === 'function') {
+                    jobId = media.enqueueYtdl(url);
+                } else {
+                    jobId = media.enqueueYt(url);
+                }
+            }
+        } catch (err) {
+            callError = err;
+        }
+
+        if (callError || !jobId) {
+            if (callError) {
+                log('Search ' + mode + ' media call failed for ' + url + ': ' + callError);
+            } else {
+                log('Search ' + mode + ' media call returned empty jobId for ' + url);
+            }
+            if (mode === 'play' && typeof media.ytStream === 'function') {
+                try {
+                    if (media.ytStream(url)) {
+                        log('Search play streaming fallback succeeded for ' + url);
+                        reply('[AutoRadio] Streaming: ' + label + ' (' + url + ')');
+                        return;
+                    }
+                } catch (streamErr) {
+                    debug('media.ytStream fallback failed: ' + streamErr);
+                }
+            }
+            dispatchSearchCandidates(mode, remaining, attempt + 1, query, reply);
+            return;
+        }
+
+        const jobKey = String(jobId);
+        manualSearchJobs[jobKey] = {
+            jobId: jobKey,
+            mode: mode,
+            candidate: candidate,
+            candidates: remaining,
+            attempt: attempt,
+            query: query,
+            reply: reply,
+            startedAt: Date.now()
+        };
+
+        log('Search (' + mode + ', attempt ' + attempt + '): ' + label + ' [' + url + ']');
+        if (attempt === 1) {
+            reply(
+                mode === 'play'
+                    ? '[AutoRadio] Playing: ' + label + ' (' + url + ')'
+                    : '[AutoRadio] Added to queue: ' + label + ' (' + url + ')'
+            );
+        } else {
+            reply('[AutoRadio] Retrying with: ' + label + ' (' + url + ')');
+        }
+    }
+
+    function executeSearchCommand(mode, rawQuery, reply) {
+        const prefix = getCommandPrefix();
+        const cmdName = mode === 'play' ? SETTINGS.searchPlayCommand : SETTINGS.searchQueueCommand;
+        const query = rawQuery ? String(rawQuery).trim() : '';
+        debug('!' + cmdName + ' invoked: query="' + query + '"');
+
+        if (!query) {
+            reply('[AutoRadio] Usage: ' + prefix + cmdName + ' <song name or YouTube URL>');
+            return;
+        }
+
+        manuallyStopped = false;
+        const directId = extractYouTubeVideoId(query);
+        if (directId) {
+            dispatchSearchCandidates(
+                mode,
+                [{ videoId: directId, title: '', artist: '', durationSec: 0, isLive: false }],
+                1,
+                query,
+                reply
+            );
+            return;
+        }
+
+        searchYouTube(query, function (results) {
+            const ordered = orderSearchResults(results, query);
+            if (ordered.length === 0) {
+                reply('[AutoRadio] No YouTube results found for "' + query + '".');
+                return;
+            }
+            dispatchSearchCandidates(mode, ordered, 1, query, reply);
+        });
     }
 
     function executeRadioCommand(action, reply) {
@@ -1815,7 +2062,9 @@ registerPlugin({
             + prefix + 'radio off | '
             + prefix + 'radio next | '
             + prefix + 'radio history | '
-            + prefix + 'radio clear'
+            + prefix + 'radio clear | '
+            + prefix + SETTINGS.searchPlayCommand + ' <song> | '
+            + prefix + SETTINGS.searchQueueCommand + ' <song>'
         );
     }
 
@@ -1825,11 +2074,13 @@ registerPlugin({
         const text = String(rawText).trim();
         if (!text.startsWith(prefix)) return;
 
-        const parts = text.slice(prefix.length).trim().split(/\s+/);
+        const trimmedAfterPrefix = text.slice(prefix.length).trim();
+        const parts = trimmedAfterPrefix.split(/\s+/);
         if (parts.length === 0 || !parts[0]) return;
 
         const cmd = parts[0].toLowerCase();
         const arg1 = parts[1] ? parts[1].toLowerCase() : '';
+        const rawRest = trimmedAfterPrefix.slice(parts[0].length).trim();
 
         // Track user-requested YouTube URLs from all default SinusBot yt commands
         if (
@@ -1844,6 +2095,7 @@ registerPlugin({
             const rawUrl = parts.slice(1).join(' ');
             const vid = extractYouTubeVideoId(rawUrl);
             if (vid) {
+                delete radioQueuedMeta[vid];
                 recentUserVideoIds[vid] = Date.now();
                 debug('Observed user ' + prefix + cmd + ' for videoId ' + vid);
             }
@@ -1857,9 +2109,19 @@ registerPlugin({
             return;
         }
 
-        // Built-in !radio fallback when command.js is not loaded
-        if (cmd === 'radio' && !radioRegisteredWithCommandLib) {
-            executeRadioCommand(arg1, replyFn);
+        // Built-in command fallbacks when command.js is not loaded
+        if (!radioRegisteredWithCommandLib) {
+            if (cmd === 'radio') {
+                executeRadioCommand(arg1, replyFn);
+                return;
+            }
+            if (cmd === SETTINGS.searchPlayCommand) {
+                executeSearchCommand('play', rawRest, replyFn);
+                return;
+            }
+            if (cmd === SETTINGS.searchQueueCommand) {
+                executeSearchCommand('queue', rawRest, replyFn);
+            }
         }
     }
 
@@ -1903,7 +2165,7 @@ registerPlugin({
         });
     }
 
-    // Optional integration with SinusBot's default command.js library so !radio appears in !help
+    // Optional integration with SinusBot's default command.js library so !radio, !yts, and !qyts appear in !help
     event.on('load', function () {
         try {
             const command = require('command');
@@ -1917,11 +2179,32 @@ registerPlugin({
                     .exec(function (client, args, reply) {
                         executeRadioCommand(args && args.action ? args.action : '', reply);
                     });
+
+                command.createCommand(SETTINGS.searchPlayCommand)
+                    .addArgument(function (args) {
+                        return args.rest.setName('query').optional();
+                    })
+                    .help('Search YouTube and play immediately (!yt equivalent)')
+                    .manual('Searches YouTube for <query> (or accepts a direct YouTube URL) and plays the top result immediately via yt-dlp.')
+                    .exec(function (client, args, reply) {
+                        executeSearchCommand('play', args && args.query ? args.query : '', reply);
+                    });
+
+                command.createCommand(SETTINGS.searchQueueCommand)
+                    .addArgument(function (args) {
+                        return args.rest.setName('query').optional();
+                    })
+                    .help('Search YouTube and add to queue (!qyt equivalent)')
+                    .manual('Searches YouTube for <query> (or accepts a direct YouTube URL) and adds the top result to the queue via yt-dlp.')
+                    .exec(function (client, args, reply) {
+                        executeSearchCommand('queue', args && args.query ? args.query : '', reply);
+                    });
+
                 radioRegisteredWithCommandLib = true;
-                debug('Registered !radio command with SinusBot command.js library.');
+                debug('Registered !radio, !' + SETTINGS.searchPlayCommand + ', and !' + SETTINGS.searchQueueCommand + ' commands with SinusBot command.js library.');
             }
         } catch (err) {
-            debug('command.js not available; using built-in chat handler for !radio.');
+            debug('command.js not available; using built-in chat handler for !radio, !' + SETTINGS.searchPlayCommand + ', and !' + SETTINGS.searchQueueCommand + '.');
         }
     });
 
@@ -1952,5 +2235,5 @@ registerPlugin({
         debug('Unloaded cleanly.');
     });
 
-    log('Loaded v' + meta.version + ' (status: ' + (radioEnabled ? 'ON' : 'OFF') + ', mode: !' + SETTINGS.enqueueMethod + ', leadTime: ' + SETTINGS.leadTimeSeconds + 's, seeds: ' + SETTINGS.seedCount + ', history: ' + history.length + ')');
+    log('Loaded v' + meta.version + ' (status: ' + (radioEnabled ? 'ON' : 'OFF') + ', mode: !' + SETTINGS.enqueueMethod + ', search: !' + SETTINGS.searchPlayCommand + '/!' + SETTINGS.searchQueueCommand + ', leadTime: ' + SETTINGS.leadTimeSeconds + 's, seeds: ' + SETTINGS.seedCount + ', history: ' + history.length + ')');
 });
